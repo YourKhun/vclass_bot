@@ -2,6 +2,8 @@
 
 Otomasi asisten belajar dan pengerjaan aktivitas V-Class Universitas Gunadarma berbasis **Playwright**, **Google Gemini AI**, dan **Telegram Bot**.
 
+> **[⬇️ Download Langsung (ZIP)](https://github.com/YourKhun/vclass_bot/archive/refs/heads/main.zip)** — Klik untuk langsung mengunduh seluruh source code tanpa perlu `git clone`.
+
 ## Fitur Utama
 - **Auto Re-Login & Session Persistence:** Menyimpan sesi login Playwright (`session.json`) dan mendukung auto re-login SSO Microsoft Gunadarma tanpa menyimpan password di `.env`.
 - **Pengerjaan Kuis Cepat & Aman:**
@@ -49,12 +51,19 @@ Pastikan di PC/Laptop sudah terpasang:
 2. Login dengan akun Google Anda, lalu klik **Get API key** -> **Create API key**.
 3. Salin API Key tersebut untuk `GEMINI_API_KEY`.
 
-### 4. Clone Repository & Instalasi Dependensi
-Buka PowerShell atau Terminal, lalu jalankan:
+### 4. Download / Clone Repository & Instalasi Dependensi
+**Opsi A — Download Langsung (Tanpa Git):**
+1. Klik **[Download ZIP](https://github.com/YourKhun/vclass_bot/archive/refs/heads/main.zip)**.
+2. Ekstrak file ZIP tersebut, lalu buka folder hasil ekstraknya di PowerShell/Terminal.
+
+**Opsi B — Clone via Git:**
 ```powershell
 git clone https://github.com/YourKhun/vclass_bot.git
 cd vclass_bot
+```
 
+Setelah masuk ke folder proyek, jalankan:
+```powershell
 # Buat dan aktifkan virtual environment
 python -m venv venv
 .\venv\Scripts\activate
