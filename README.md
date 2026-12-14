@@ -28,32 +28,87 @@ vclass_bot/
 └── .env.example         # Contoh konfigurasi environment
 ```
 
-## Instalasi & Penggunaan
+---
 
-1. **Clone repository & buat virtual environment:**
-   ```bash
-   git clone https://github.com/YourKhun/vclass_bot.git
-   cd vclass_bot
-   python -m venv venv
-   .\venv\Scripts\activate
-   ```
+## Panduan Instalasi Lengkap (Dari Awal Sampai Akhir)
 
-2. **Install dependensi:**
-   ```bash
-   pip install playwright google-genai fpdf2 pypdf python-pptx requests python-dotenv pillow
-   playwright install chromium
-   ```
+### 1. Persiapan Prasyarat
+Pastikan di PC/Laptop sudah terpasang:
+- **Python 3.10+** (centang *Add Python to PATH* saat instalasi).
+- **Git** dan **Browser Brave** (atau Chromium).
 
-3. **Konfigurasi `.env`:**
-   Salin `.env.example` menjadi `.env`, lalu isi `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, dan identitas mahasiswa Anda.
+### 2. Membuat Bot Telegram & Mendapatkan Chat ID
+1. Buka Telegram, cari **`@BotFather`**, lalu kirim perintah `/newbot`.
+2. Ikuti instruksi untuk memberi **Nama Bot** dan **Username Bot** (harus diakhiri `bot`, contoh: `vclass_rafi_bot`).
+3. Setelah selesai, `@BotFather` akan memberikan **HTTP API Token** (contoh: `123456789:ABCdef...`). Simpan token ini untuk `TELEGRAM_BOT_TOKEN`.
+4. Cari **`@userinfobot`** di Telegram, lalu tekan **Start** untuk mendapatkan **Id** angka Anda (contoh: `5316462616`). Simpan angka ini untuk `TELEGRAM_CHAT_ID`.
+5. **Penting:** Buka bot yang baru Anda buat di Telegram dan tekan tombol **Start** agar bot bisa mengirim pesan ke Anda.
 
-4. **Jalankan bot:**
-   - Login awal untuk menyimpan sesi:
-     ```bash
-     python main.py
-     ```
-   - Jalankan listener Telegram:
-     ```bash
-     python bot_telegram.py
-     ```
-   - Atau jalankan di background Windows: klik ganda `jalankan_bot.vbs`.
+### 3. Mendapatkan Gemini API Key
+1. Buka [Google AI Studio](https://aistudio.google.com/).
+2. Login dengan akun Google Anda, lalu klik **Get API key** -> **Create API key**.
+3. Salin API Key tersebut untuk `GEMINI_API_KEY`.
+
+### 4. Clone Repository & Instalasi Dependensi
+Buka PowerShell atau Terminal, lalu jalankan:
+```powershell
+git clone https://github.com/YourKhun/vclass_bot.git
+cd vclass_bot
+
+# Buat dan aktifkan virtual environment
+python -m venv venv
+.\venv\Scripts\activate
+
+# Install seluruh library yang dibutuhkan
+pip install playwright google-genai fpdf2 pypdf python-pptx requests python-dotenv pillow
+
+# Install browser Chromium untuk Playwright
+playwright install chromium
+```
+
+### 5. Konfigurasi File `.env`
+Salin file `.env.example` menjadi `.env`:
+```powershell
+copy .env.example .env
+```
+Buka `.env` dan isi nilai-nilainya:
+```env
+GEMINI_API_KEY="isi_api_key_gemini_anda"
+TELEGRAM_BOT_TOKEN="isi_token_dari_botfather"
+TELEGRAM_CHAT_ID="isi_chat_id_telegram_anda"
+
+CONFIRM_BEFORE_SUBMIT="true"
+ALLOW_REATTEMPT="false"
+WHITELIST_COURSES=""
+BLACKLIST_COURSES=""
+
+NAMA_MAHASISWA="Nama Lengkap Anda"
+NPM="NPM Anda"
+KELAS="Kelas Anda"
+ABSEN="Nomor Absen"
+```
+- `CONFIRM_BEFORE_SUBMIT="true"`: Bot akan meminta konfirmasi tombol `[✅ Submit]` / `[❌ Batal]` di Telegram sebelum mengirim kuis. Ubah ke `"false"` jika ingin langsung submit otomatis.
+
+### 6. Login Awal V-Class (Menyimpan Sesi SSO Microsoft)
+Jalankan perintah berikut **satu kali** untuk login ke V-Class Gunadarma:
+```powershell
+python main.py
+```
+- Browser akan terbuka; silakan login menggunakan tombol **Login Mahasiswa Gunadarma dengan Microsoft**.
+- Setelah berhasil masuk ke dashboard V-Class, sesi otomatis tersimpan ke `session.json` sehingga untuk pemakaian berikutnya bot dapat melakukan *auto re-login* tanpa perlu memasukkan password lagi.
+
+### 7. Menjalankan Bot
+- **Cara A — Lewat Terminal (Manual):**
+  ```powershell
+  python bot_telegram.py
+  ```
+- **Cara B — Berjalan 24/7 di Background Windows (Tanpa Membuka Terminal/VS Code):**
+  Klik ganda file `jalankan_bot.vbs` di folder proyek. (Opsional: salin shortcut `jalankan_bot.vbs` ke folder Startup Windows `Win + R` -> `shell:startup` agar otomatis menyala saat laptop dinyalakan).
+
+### 8. Perintah Utama di Telegram
+- `/aktif` / `/nonaktif` — Mengaktifkan atau menjeda status siaga bot.
+- `/cek` — Memeriksa daftar tugas & kuis di kalender V-Class.
+- `/kerjakan` — Mulai memindai dan mengerjakan kuis yang belum selesai.
+- `/status`, `/pause`, `/resume`, `/stop` — Memantau progres, menjeda, melanjutkan, atau menghentikan worker.
+- `/draft <url>` — Membuatkan draf tugas PDF/PPTX untuk tugas upload tertentu.
+- `/clear` — Membersihkan riwayat pesan di kolom chat Telegram.
