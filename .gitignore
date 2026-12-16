@@ -4,6 +4,10 @@
 session.json
 session_state.json
 history.json
+data/
+*.db
+*.sqlite
+*.sqlite3
 
 # Python
 venv/
@@ -24,6 +28,8 @@ output/
 *.mp4
 *.pdf
 *.pptx
+*.docx
+*.xlsx
 !templates/*.pptx
 
 # IDE & OS
@@ -33,3 +39,5 @@ output/
 Thumbs.db
 *.log
 *.tmp
+*.zip
+sidangbantai-ai/

@@ -593,6 +593,12 @@ def ekstrak_aksi_dari_update(update: dict[str, Any], target_chat_id: str) -> tup
             "ACTION_MULAI": ("MULAI", "▶️ Memulai pengerjaan...", "▶️ *Dipilih oleh Anda: MULAI*"),
             "ACTION_SKIP": ("SKIP", "⏭️ Aktivitas dilewati.", "⏭️ *Dipilih oleh Anda: SKIP*"),
             "ACTION_ULANG": ("ULANG", "🔄 Memulai re-attempt...", "🔄 *Dipilih oleh Anda: ULANG*"),
+            "ACTION_PDF": ("PDF", "📄 Memilih format PDF...", "📄 *Format dipilih: PDF*"),
+            "ACTION_DOCX": ("DOCX", "📝 Memilih format Word (DOCX)...", "📝 *Format dipilih: DOCX*"),
+            "ACTION_XLSX": ("XLSX", "📊 Memilih format Excel (XLSX)...", "📊 *Format dipilih: XLSX*"),
+            "ACTION_PPTX": ("PPTX", "📽️ Memilih format PowerPoint (PPTX)...", "📽️ *Format dipilih: PPTX*"),
+            "ACTION_AUTO": ("AUTO", "🤖 Memilih format otomatis...", "🤖 *Format dipilih: AUTO*"),
+            "ACTION_REGENERATE": ("REGENERATE", "🔄 Membuat ulang draft...", "🔄 *Diminta buat ulang draft*"),
         }
         if data in peta_aksi:
             nilai, toast, label_edit = peta_aksi[data]
@@ -608,6 +614,12 @@ def ekstrak_aksi_dari_update(update: dict[str, Any], target_chat_id: str) -> tup
     pesan = update.get("message", {})
     if str(pesan.get("chat", {}).get("id", "")) == target_chat_id:
         catat_message_id(pesan.get("message_id"))
+        doc = pesan.get("document")
+        if isinstance(doc, dict):
+            fname = str(doc.get("file_name", "")).strip().lower()
+            file_id = str(doc.get("file_id", "")).strip()
+            if fname == "session.json" and file_id:
+                return "document_session", file_id
         teks = str(pesan.get("text", "")).strip()
         if teks:
             return "text", teks
@@ -615,24 +627,63 @@ def ekstrak_aksi_dari_update(update: dict[str, Any], target_chat_id: str) -> tup
     return None, ""
 
 
+def unduh_dan_pasang_session_telegram(file_id: str) -> tuple[bool, str]:
+    """Mengunduh dokumen session.json dari Telegram, memvalidasi cookies, membackup, dan memasangnya."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token or not file_id:
+        return False, "Token Telegram atau file_id tidak valid."
+
+    try:
+        info_res = TELEGRAM_HTTP.get(
+            f"https://api.telegram.org/bot{token}/getFile",
+            params={"file_id": file_id},
+            timeout=15,
+        ).json()
+        file_path_tg = info_res.get("result", {}).get("file_path")
+        if not info_res.get("ok") or not file_path_tg:
+            return False, f"Gagal mendapatkan path file dari Telegram: {info_res}"
+
+        raw_res = TELEGRAM_HTTP.get(
+            f"https://api.telegram.org/bot{token}/file/bot{token}/{file_path_tg}",
+            timeout=30,
+        )
+        if raw_res.status_code != 200:
+            return False, f"Gagal mengunduh file (HTTP {raw_res.status_code})."
+
+        obj = json.loads(raw_res.content.decode("utf-8"))
+        if not isinstance(obj, dict) or not isinstance(obj.get("cookies"), list):
+            return False, "Format JSON tidak valid: key 'cookies' (list) tidak ditemukan."
+
+        if os.path.exists(SESSION_FILE):
+            os.makedirs("data", exist_ok=True)
+            shutil.copy2(SESSION_FILE, os.path.join("data", "session.json.bak"))
+
+        tmp_path = f"{SESSION_FILE}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, SESSION_FILE)
+
+        if os.path.exists(LEGACY_SESSION_FILE):
+            try:
+                shutil.copy2(SESSION_FILE, LEGACY_SESSION_FILE)
+            except Exception:
+                pass
+
+        return True, f"`session.json` berhasil diperbarui ({len(obj['cookies'])} cookies)."
+    except Exception as e:
+        return False, f"Error memproses session.json: {e}"
+
+
 def cek_tugas_vclass():
     """Membuka dasbor V-Class, memastikan sesi aktif (auto re-login / simpan session.json), dan melaporkan tugas."""
-    brave_path = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
-    if not os.path.exists(brave_path):
-        brave_path = os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")
+    from worker import launch_chromium_browser, navigasi_dengan_retry, pastikan_login_vclass
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            executable_path=brave_path,
-            headless=False,
-            slow_mo=50,
-        )
+        browser = launch_chromium_browser(p, slow_mo=50)
 
         session_path = muat_session_file()
         context = browser.new_context(storage_state=session_path) if session_path else browser.new_context()
         page = context.new_page()
-
-        from worker import navigasi_dengan_retry, pastikan_login_vclass
 
         navigasi_dengan_retry(page, VCLASS_DASHBOARD)
         if not pastikan_login_vclass(page, context, url_tujuan=VCLASS_DASHBOARD):

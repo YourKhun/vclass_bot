@@ -1,0 +1,3 @@
+bot.apantad.cv {
+    reverse_proxy vclass-bot:8080
+}

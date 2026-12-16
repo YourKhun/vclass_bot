@@ -18,6 +18,7 @@ from generator import (
     buat_pptx_dari_template,
     ekstrak_teks_pdf,
     ekstrak_teks_pptx,
+    generate_dokumen_tugas,
     jawab_batch_soal_kuis,
     jawab_pertanyaan_natural,
     susun_materi_dokumen,
@@ -176,14 +177,37 @@ def aksi_dengan_retry(aksi_fn: Callable[[], Any], deskripsi: str = "aksi", max_r
 # ==============================================================================
 
 
+_STATE_MIGRATED = False
+
+
+def _ensure_state_ready():
+    """Menginisialisasi SQLite state dan melakukan migrasi satu kali dari history.json bila ada."""
+    global _STATE_MIGRATED
+    if _STATE_MIGRATED:
+        return
+    try:
+        import state
+
+        state.init_db()
+        state.migrasi_dari_history_json(HISTORY_FILE)
+        _STATE_MIGRATED = True
+    except Exception as e:
+        print(f"⚠️ Gagal inisialisasi state SQLite: {e}")
+
+
 def ekstrak_kunci_aktivitas(url: str) -> str:
-    """Mengubah URL aktivitas Moodle menjadi kunci kanonik (mis. 'quiz:1234' atau 'assign:5678')."""
-    if not url:
-        return ""
-    match = re.search(r"/mod/(quiz|assign)/[^?]*\?[^#]*\bid=(\d+)", url, re.IGNORECASE)
-    if match:
-        return f"{match.group(1).lower()}:{match.group(2)}"
-    return url.split("#")[0].rstrip("/")
+    """Mengubah URL aktivitas Moodle menjadi kunci kanonik (quiz/assign/forum/forum_discuss)."""
+    try:
+        import state
+
+        return state.ekstrak_kunci_aktivitas(url)
+    except Exception:
+        if not url:
+            return ""
+        match = re.search(r"/mod/(quiz|assign|forum)/[^?]*\?[^#]*\bid=(\d+)", url, re.IGNORECASE)
+        if match:
+            return f"{match.group(1).lower()}:{match.group(2)}"
+        return url.split("#")[0].rstrip("/")
 
 
 def muat_history() -> dict[str, dict[str, Any]]:
@@ -213,13 +237,23 @@ def simpan_history(data: dict[str, dict[str, Any]]):
 
 
 def cek_sudah_di_history(url: str) -> dict[str, Any] | None:
-    """Mengecek apakah aktivitas tercatat selesai di history.json."""
+    """Mengecek apakah aktivitas tercatat selesai di SQLite state (atau fallback history.json)."""
+    _ensure_state_ready()
+    try:
+        import state
+
+        entri_db = state.sudah_selesai(url)
+        if entri_db:
+            return entri_db
+    except Exception:
+        pass
+
     kunci = ekstrak_kunci_aktivitas(url)
     if not kunci:
         return None
     data = muat_history()
     entri = data.get(kunci)
-    if isinstance(entri, dict) and entri.get("status") in {"completed", "submitted", "graded", "auto_submitted"}:
+    if isinstance(entri, dict) and entri.get("status") in {"completed", "submitted", "graded", "posted", "auto_submitted"}:
         return entri
     return None
 
@@ -232,7 +266,22 @@ def catat_aktivitas_selesai(
     alasan: str = "",
     course: str = "",
 ):
-    """Mencatat aktivitas selesai ke history.json agar tidak pernah dikerjakan ulang tanpa izin."""
+    """Mencatat aktivitas selesai ke SQLite state dan history.json agar tidak dikerjakan ulang."""
+    _ensure_state_ready()
+    try:
+        import state
+
+        state.catat_aktivitas(
+            url=url,
+            title=title,
+            activity_type=jenis,
+            status=status,
+            reason=alasan,
+            course=course,
+        )
+    except Exception as e:
+        print(f"⚠️ Gagal mencatat ke SQLite state: {e}")
+
     kunci = ekstrak_kunci_aktivitas(url)
     if not kunci:
         return
@@ -1119,12 +1168,56 @@ def klik_halaman_kuis_berikutnya(
 # ==============================================================================
 
 
-def get_brave_path() -> str:
-    """Mendapatkan path executable Brave Browser di Windows."""
+def get_brave_path() -> str | None:
+    """Mendapatkan path executable Brave Browser di Windows, atau None jika di Linux/Docker."""
+    if os.name != "nt":
+        return None
     brave_path = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"
-    if not os.path.exists(brave_path):
-        brave_path = os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")
-    return brave_path
+    if os.path.exists(brave_path):
+        return brave_path
+    local_brave = os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")
+    if local_brave and os.path.exists(local_brave):
+        return local_brave
+    return None
+
+
+def is_headless_mode(default_headless: bool = False) -> bool:
+    """Menentukan apakah Playwright dijalankan headless (otomatis True di Linux/Docker)."""
+    env_val = os.getenv("HEADLESS")
+    if env_val is not None and env_val.strip() != "":
+        return env_val.strip().lower() in ("1", "true", "yes", "on", "ya")
+    if os.name != "nt" or os.path.exists("/.dockerenv"):
+        return True
+    return default_headless
+
+
+def launch_chromium_browser(playwright_instance: Any, headless: bool | None = None, slow_mo: int = 50) -> Any:
+    """Meluncurkan Chromium/Brave secara lintas platform (Windows GUI maupun VPS Linux/Docker)."""
+    in_linux_or_docker = os.name != "nt" or os.path.exists("/.dockerenv")
+    if in_linux_or_docker and not os.getenv("DISPLAY"):
+        use_headless = True
+    elif headless is not None:
+        use_headless = bool(headless)
+    else:
+        use_headless = is_headless_mode(False)
+
+    kwargs: dict[str, Any] = {
+        "headless": use_headless,
+        "slow_mo": slow_mo,
+    }
+
+    custom_exec = (os.getenv("BROWSER_EXECUTABLE_PATH") or "").strip()
+    if custom_exec and os.path.exists(custom_exec):
+        kwargs["executable_path"] = custom_exec
+    elif os.name == "nt":
+        brave_exec = get_brave_path()
+        if brave_exec and os.path.exists(brave_exec):
+            kwargs["executable_path"] = brave_exec
+
+    if os.name != "nt":
+        kwargs["args"] = ["--no-sandbox", "--disable-dev-shm-usage"]
+
+    return playwright_instance.chromium.launch(**kwargs)
 
 
 def pastikan_login_vclass(page: Any, context: Any, url_tujuan: str | None = None) -> bool:
@@ -2285,26 +2378,27 @@ def kerjakan_tugas_upload(
     judul_aktivitas: str = "",
     kursus: str = "",
 ):
-    """Membaca instruksi tugas, membuat file PDF/PPTX berbasis modul materi dosen, dan mengunggahnya jika disetujui."""
+    """Membaca instruksi tugas, membuat file PDF/DOCX/XLSX/PPTX berbasis modul materi dosen, dan mengunggahnya jika disetujui."""
     print(f"\n📄 Membaca instruksi tugas untuk dibuat menjadi {format_pilihan.upper()}...")
-    instruksi = page.locator("#intro, .activity-description").inner_text().strip()
+    instruksi_el = page.locator("#intro, .activity-description")
+    instruksi = instruksi_el.inner_text().strip() if instruksi_el.count() > 0 else page.title()
 
     if not konteks_materi and context:
         konteks_materi = ambil_konteks_materi_pertemuan(page, context)
 
-    data_konten = susun_materi_dokumen(instruksi, format_file=format_pilihan, konteks_materi=konteks_materi)
-
-    if format_pilihan.lower() == "pptx":
-        template_file = "templates/template_kuliah.pptx"
-        if not os.path.exists(template_file):
-            print(f"❌ File '{template_file}' belum ada! Taruh dulu template PPTX kamu di folder templates/.")
-            return
-        file_hasil = buat_pptx_dari_template(template_file, data_konten["slides"], data_konten["judul_file"])
-    else:
-        file_hasil = buat_pdf_tugas(data_konten["judul_dokumen"], data_konten["isi_lengkap"], data_konten["nama_file"])
+    try:
+        file_hasil, fmt_aktual, _ = generate_dokumen_tugas(
+            instruksi_tugas=instruksi,
+            format_file=format_pilihan,
+            konteks_materi=konteks_materi,
+            judul=judul_aktivitas or page.title(),
+        )
+    except FileNotFoundError as err_tpl:
+        print(f"❌ {err_tpl}")
+        return
 
     kirim_notif_telegram(
-        f"📎 *PREVIEW DRAF TUGAS ({format_pilihan.upper()})*\n\n"
+        f"📎 *PREVIEW DRAF TUGAS ({fmt_aktual.upper()})*\n\n"
         f"Silakan periksa file terlampir sebelum bot mengunggah dan men-submit ke V-Class.",
         file_hasil,
     )
@@ -2361,7 +2455,7 @@ def jalankan_worker():
             return
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path=get_brave_path(), headless=False, slow_mo=50)
+        browser = launch_chromium_browser(p, slow_mo=50)
         session_path = muat_session_file()
         context = browser.new_context(storage_state=session_path) if session_path else browser.new_context()
         page = context.new_page()
@@ -2422,7 +2516,7 @@ def jalankan_worker():
                 return
 
             konteks_materi = ambil_konteks_materi_pertemuan(page, context)
-            pilihan = input("Tugas ini mau dibuat format apa? Ketik 'pdf' atau 'pptx': ").strip().lower()
+            pilihan = input("Tugas ini mau dibuat format apa? Ketik 'pdf', 'docx', 'xlsx', 'pptx', atau 'auto': ").strip().lower()
             kerjakan_tugas_upload(
                 page,
                 context=context,

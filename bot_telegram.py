@@ -8,18 +8,24 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 
+import scanner
+import state
+from forum import eksekusi_forum_pada_page, proses_forum_url
 from generator import (
     buat_pdf_tugas,
     buat_pptx_dari_template,
+    generate_dokumen_tugas,
 )
 from main import (
     SESSION_FILE,
     TELEGRAM_HTTP,
+    VCLASS_DASHBOARD,
     bersihkan_chat_telegram,
     ekstrak_aksi_dari_update,
     kirim_media_tertunda_sekarang,
@@ -27,6 +33,7 @@ from main import (
     kirim_notif_telegram,
     kirim_video_telegram,
     muat_session_file,
+    unduh_dan_pasang_session_telegram,
 )
 from worker import (
     LivePreviewMonitor,
@@ -42,10 +49,12 @@ from worker import (
     ekstrak_metadata_aktivitas,
     get_brave_path,
     is_confirm_before_submit_enabled,
+    is_headless_mode,
     is_reattempt_mode_enabled,
     jeda_acak,
     klik_halaman_kuis_berikutnya,
     lakukan_auto_submit_darurat,
+    launch_chromium_browser,
     navigasi_dengan_retry,
     pastikan_login_vclass,
     periksa_dan_lengkapi_summary_kuis,
@@ -73,7 +82,22 @@ USER_REPLY_QUEUE: queue.Queue[str] = queue.Queue()
 LISTENER_ACTIVE = False
 WORKER_THREAD: threading.Thread | None = None
 BOT_STANDBY_ENABLED = True
+BOT_STARTED_AT = datetime.now(WIB)
 _INSTANCE_SOCKET: socket.socket | None = None
+_ACTION_TOKENS = {
+    "SUBMIT",
+    "BATAL",
+    "SKIP",
+    "MULAI",
+    "ULANG",
+    "REGENERATE",
+    "STOP",
+    "PDF",
+    "DOCX",
+    "XLSX",
+    "PPTX",
+    "AUTO",
+}
 
 
 def _kunci_instance_tunggal(port: int = 47831) -> bool:
@@ -109,14 +133,23 @@ def bersihkan_antrean_chat():
         pass
 
 
+def _normalisasi_balasan(nilai: str, preserve_raw: bool = False) -> str:
+    teks = (nilai or "").strip()
+    if not preserve_raw:
+        return teks.upper()
+    atas = teks.upper()
+    return atas if atas in _ACTION_TOKENS else teks
+
+
 def tunggu_balasan(
     timeout_detik: int = 3600,
     control: WorkerControl | None = None,
     bersihkan_dulu: bool = False,
+    preserve_raw: bool = False,
 ) -> str:
     """
-    Menunggu balasan teks atau klik inline button Telegram (SUBMIT, BATAL, SKIP, MULAI, ULANG, PDF, PPTX).
-    Mendukung mode background worker (via USER_REPLY_QUEUE) maupun pemanggilan standalone.
+    Menunggu balasan teks atau klik inline button Telegram (SUBMIT, BATAL, SKIP, MULAI, ULANG, dsb.).
+    Jika preserve_raw=True, teks bebas (catatan revisi) dikembalikan apa adanya tanpa diubah ke huruf kapital.
     """
     global LAST_UPDATE_ID
     if bersihkan_dulu:
@@ -131,7 +164,7 @@ def tunggu_balasan(
             try:
                 balasan = USER_REPLY_QUEUE.get(timeout=0.5)
                 if balasan:
-                    return balasan.strip().upper()
+                    return _normalisasi_balasan(balasan, preserve_raw=preserve_raw)
             except queue.Empty:
                 continue
         return "SKIP"
@@ -149,7 +182,7 @@ def tunggu_balasan(
                 LAST_UPDATE_ID = update["update_id"]
                 jenis, nilai = ekstrak_aksi_dari_update(update, CHAT_ID)
                 if jenis in ("text", "callback") and nilai:
-                    return nilai.strip().upper()
+                    return _normalisasi_balasan(nilai, preserve_raw=preserve_raw)
         except Exception:
             time.sleep(2)
     return "SKIP"
@@ -503,7 +536,7 @@ def eksekusi_upload_live(
     url_aktivitas: str = "",
     kursus: str = "",
 ) -> str:
-    """Menyusun dan mengunggah tugas PDF/PPTX berbasis konteks materi dengan persetujuan pengguna."""
+    """Menyusun dan mengunggah tugas PDF/DOCX/XLSX/PPTX berbasis konteks materi dengan persetujuan pengguna."""
     instruksi_el = page.locator("#intro, .activity-description")
     instruksi = instruksi_el.inner_text().strip() if instruksi_el.count() > 0 else page.title()
 
@@ -512,12 +545,25 @@ def eksekusi_upload_live(
         monitor.update_screen_from_page(page, f"📄 *Tugas Upload:* _{page.title()}_")
 
     bersihkan_antrean_chat()
-    kirim_notif_telegram(
+    tombol_format = [
+        [
+            {"text": "📄 PDF", "callback_data": "ACTION_PDF"},
+            {"text": "📝 DOCX", "callback_data": "ACTION_DOCX"},
+            {"text": "📊 XLSX", "callback_data": "ACTION_XLSX"},
+        ],
+        [
+            {"text": "📽️ PPTX", "callback_data": "ACTION_PPTX"},
+            {"text": "🤖 AUTO", "callback_data": "ACTION_AUTO"},
+            {"text": "⏭️ SKIP", "callback_data": "ACTION_SKIP"},
+        ],
+    ]
+    kirim_notif_dengan_tombol(
         f"📄 *Ditemukan Tugas Upload File:*\n_{page.title()}_\n\n"
-        "Balas *PDF* atau *PPTX* untuk membuat drafnya (atau *SKIP* untuk melewati)."
+        "Pilih format dokumen (*PDF / DOCX / XLSX / PPTX / AUTO*) atau klik *SKIP* untuk melewati.",
+        tombol_format,
     )
     pilihan = tunggu_balasan(bersihkan_dulu=False)
-    if pilihan not in ["PDF", "PPTX"]:
+    if pilihan not in ["PDF", "DOCX", "XLSX", "PPTX", "AUTO"]:
         if monitor:
             monitor.log_status("⏭️ Tugas upload dilewati oleh pengguna.")
         kirim_notif_telegram("⏭️ Tugas dilewati.")
@@ -530,32 +576,60 @@ def eksekusi_upload_live(
             monitor.log_status("📚 Mengambil konteks materi modul dosen...")
         konteks_materi = ambil_konteks_materi_pertemuan(page, context)
 
-    if monitor:
-        monitor.log_status(f"✍️ Menyusun draf dokumen {pilihan}...")
-    data_konten = susun_materi_dokumen(instruksi, format_file, konteks_materi=konteks_materi)
+    catatan_revisi = ""
+    file_hasil = ""
+    keputusan_akhir = "BATAL"
 
-    if format_file == "pptx":
-        template_file = "templates/template_kuliah.pptx"
-        if not os.path.exists(template_file):
-            kirim_notif_telegram("❌ File `templates/template_kuliah.pptx` tidak ditemukan.")
+    while True:
+        if monitor:
+            monitor.log_status(f"✍️ Menyusun draf dokumen {pilihan}...")
+        try:
+            file_hasil, fmt_aktual, _ = generate_dokumen_tugas(
+                instruksi_tugas=instruksi,
+                format_file=format_file,
+                konteks_materi=konteks_materi,
+                judul=page.title(),
+                catatan_revisi=catatan_revisi,
+            )
+        except FileNotFoundError as err_tpl:
+            kirim_notif_telegram(f"❌ {err_tpl}")
             return "error"
-        file_hasil = buat_pptx_dari_template(template_file, data_konten["slides"], data_konten["judul_file"])
-    else:
-        file_hasil = buat_pdf_tugas(data_konten["judul_dokumen"], data_konten["isi_lengkap"], data_konten["nama_file"])
 
-    if monitor:
-        monitor.log_status(f"📎 Draf {pilihan} siap, menunggu konfirmasi SUBMIT...")
+        label_fmt = fmt_aktual.upper()
+        if monitor:
+            monitor.log_status(f"📎 Draf {label_fmt} siap, menunggu konfirmasi SUBMIT...")
 
-    tombol = [[{"text": "✅ Submit", "callback_data": "ACTION_SUBMIT"}, {"text": "❌ Batal", "callback_data": "ACTION_BATAL"}]]
-    bersihkan_antrean_chat()
-    kirim_notif_dengan_tombol(
-        f"📎 *PREVIEW DRAF ({pilihan}) SUDAH JADI!*\n\n"
-        "Periksa file terlampir. Klik *[✅ Submit]* atau balas *SUBMIT* untuk mengumpulkan, atau *[❌ Batal]*.",
-        tombol,
-        file_path=file_hasil,
-    )
+        tombol = [
+            [
+                {"text": "✅ Submit", "callback_data": "ACTION_SUBMIT"},
+                {"text": "🔄 Buat Ulang", "callback_data": "ACTION_REGENERATE"},
+                {"text": "❌ Batal", "callback_data": "ACTION_BATAL"},
+            ]
+        ]
+        bersihkan_antrean_chat()
+        kirim_notif_dengan_tombol(
+            f"📎 *PREVIEW DRAF ({label_fmt}) SUDAH JADI!*\n\n"
+            "Periksa file terlampir. Klik *[✅ Submit]*, *[🔄 Buat Ulang]*, *[❌ Batal]*, "
+            "atau balas langsung dengan catatan revisi (misal: _\"tambahkan kesimpulan & contoh tabel\"_).",
+            tombol,
+            file_path=file_hasil,
+        )
 
-    if tunggu_balasan(bersihkan_dulu=False) == "SUBMIT":
+        balasan = tunggu_balasan(bersihkan_dulu=False, preserve_raw=True)
+        balasan_upper = balasan.upper()
+        if balasan_upper == "REGENERATE":
+            catatan_revisi = "Buat ulang variasi struktur dan pembahasan yang lebih tajam dan rapi."
+            continue
+        if balasan_upper not in {"SUBMIT", "BATAL", "SKIP", "STOP"} and balasan.strip():
+            catatan_revisi = balasan.strip()
+            if monitor:
+                monitor.log_status(f"✏️ Merevisi dokumen sesuai catatan: {catatan_revisi[:45]}...")
+            continue
+
+        keputusan_akhir = balasan_upper
+        break
+
+    if keputusan_akhir == "SUBMIT":
         if monitor:
             monitor.log_status("🚀 Mengunggah file tugas ke V-Class...")
         if allow_reattempt:
@@ -609,7 +683,7 @@ def pindai_kalender_lengkap() -> tuple[list[dict[str, str]], str]:
     """
     os.makedirs("output", exist_ok=True)
     with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path=get_brave_path(), headless=True)
+        browser = launch_chromium_browser(p, headless=True, slow_mo=0)
         session_path = muat_session_file()
         context = browser.new_context(storage_state=session_path) if session_path else browser.new_context()
         page = context.new_page()
@@ -637,7 +711,7 @@ def pindai_kalender_lengkap() -> tuple[list[dict[str, str]], str]:
             kursus_el = event.locator("a[href*='/course/view.php']").first
             kursus = kursus_el.inner_text().strip() if kursus_el.count() > 0 else ""
 
-            link_aktivitas = event.locator("a[href*='/mod/quiz/'], a[href*='/mod/assign/']").first
+            link_aktivitas = event.locator("a[href*='/mod/quiz/'], a[href*='/mod/assign/'], a[href*='/mod/forum/']").first
             if link_aktivitas.count() == 0:
                 continue
 
@@ -652,13 +726,19 @@ def pindai_kalender_lengkap() -> tuple[list[dict[str, str]], str]:
 
             url_terlihat.add(href)
             riwayat = cek_sudah_di_history(href)
+            if "mod/quiz" in href:
+                tipe_act = "quiz"
+            elif "mod/forum" in href:
+                tipe_act = "forum"
+            else:
+                tipe_act = "assign"
             daftar_item.append(
                 {
                     "url": href,
                     "title": judul,
                     "course": kursus,
                     "deadline": waktu,
-                    "type": "quiz" if "mod/quiz" in href else "assign",
+                    "type": tipe_act,
                     "history_status": str(riwayat.get("status", "")) if riwayat else "",
                 }
             )
@@ -747,7 +827,7 @@ def proses_tugas(daftar_url_atau_item: list[Any], control: WorkerControl | None 
     browser = None
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=get_brave_path(), headless=False, slow_mo=50)
+            browser = launch_chromium_browser(p, slow_mo=50)
             session_path = muat_session_file()
             context = browser.new_context(
                 storage_state=session_path,
@@ -968,6 +1048,26 @@ def proses_tugas(daftar_url_atau_item: list[Any], control: WorkerControl | None 
                     ctrl.tambah_manual(f"{judul_aktivitas} — {meta['course']} (Deadline: {meta['deadline']})")
                     continue
 
+                elif "mod/forum" in url:
+                    hasil_forum = eksekusi_forum_pada_page(
+                        page,
+                        context=context,
+                        url=url,
+                        tunggu_balasan_fn=lambda: tunggu_balasan(control=ctrl, bersihkan_dulu=False, preserve_raw=True),
+                        monitor=monitor,
+                        control=ctrl,
+                        allow_repost=REATTEMPT_MODE,
+                    )
+                    if hasil_forum == "posted":
+                        ctrl.tambah_berhasil(f"{judul_aktivitas} (forum)")
+                    elif hasil_forum == "skipped":
+                        ctrl.tambah_skip(f"{judul_aktivitas} (forum)")
+                    elif hasil_forum == "stopped":
+                        break
+                    else:
+                        ctrl.tambah_gagal(f"{judul_aktivitas} (forum)")
+                    continue
+
     except Exception as e:
         monitor.log_status(f"❌ Error siklus worker: {str(e)[:80]}")
         ctrl.tambah_gagal(f"Error worker: {str(e)[:80]}")
@@ -992,7 +1092,7 @@ def proses_draft_tugas_url(url: str, control: WorkerControl | None = None):
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=get_brave_path(), headless=False, slow_mo=50)
+            browser = launch_chromium_browser(p, slow_mo=50)
             session_path = muat_session_file()
             context = browser.new_context(storage_state=session_path) if session_path else browser.new_context()
             page = context.new_page()
@@ -1037,15 +1137,81 @@ def proses_draft_tugas_url(url: str, control: WorkerControl | None = None):
         ctrl.selesai_siklus()
 
 
+def _jalankan_keepalive_sesi():
+    """Menyegarkan cookie V-Class & SSO secara berkala di background dan memberi alert jika sesi mati."""
+    browser = None
+    try:
+        with sync_playwright() as p:
+            browser = launch_chromium_browser(p, headless=True, slow_mo=0)
+            session_path = muat_session_file()
+            context = browser.new_context(storage_state=session_path) if session_path else browser.new_context()
+            page = context.new_page()
+            navigasi_dengan_retry(page, VCLASS_DASHBOARD)
+            ok = pastikan_login_vclass(page, context, url_tujuan=VCLASS_DASHBOARD)
+            if ok:
+                print(f"🔄 [KEEPALIVE {datetime.now(WIB).strftime('%H:%M WIB')}] Sesi V-Class sehat.")
+            elif not state.sudah_kirim_alert("session_expired", cooldown_hours=12.0):
+                state.catat_alert("session_expired")
+                kirim_notif_telegram(
+                    "🔐 *Peringatan Sesi V-Class Kedaluwarsa!*\n\n"
+                    "Auto re-login SSO gagal menyegarkan sesi. "
+                    "Jalankan `python main.py` di laptop lalu kirim langsung file `session.json` ke chat Telegram ini untuk memperbarui sesi secara remote."
+                )
+    except Exception as err_ka:
+        print(f"⚠️ Keep-alive sesi mengalami kendala: {err_ka}")
+    finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+
+def _cek_deadline_mendesak():
+    """Memeriksa tenggat tugas/kuis yang tersisa < 24 jam (tier H-24, H-6, H-2) tanpa spam."""
+    try:
+        items, ss = pindai_kalender_lengkap()
+        mendesak: list[str] = []
+        for it in items:
+            if it.get("history_status"):
+                continue
+            tier, sisa_jam = scanner.hitung_urgensi_deadline(it.get("deadline", ""))
+            if not tier or sisa_jam is None:
+                continue
+            key_act = state.ekstrak_kunci_aktivitas(it["url"]) or it["url"]
+            alert_key = f"urgent:{key_act}:{tier}"
+            if state.sudah_kirim_alert(alert_key, cooldown_hours=24.0):
+                continue
+            state.catat_alert(alert_key)
+            jam_txt = f"{sisa_jam:.1f} jam lagi" if sisa_jam >= 1.0 else f"{int(sisa_jam * 60)} menit lagi"
+            mendesak.append(
+                f"• *[{tier}] {it['title']}* ({it.get('course') or '-'})\n"
+                f"  └ Sisa waktu: *{jam_txt}* | Tenggat: {it['deadline']}"
+            )
+        if mendesak:
+            kirim_notif_telegram(
+                "🚨 *PERINGATAN DEADLINE MENDEKAT!*\n\n"
+                + "\n\n".join(mendesak)
+                + "\n\nKetik `/kerjakan` atau `/draft <url>` untuk memprosesnya sekarang.",
+                ss,
+            )
+    except Exception as err_u:
+        print(f"⚠️ Gagal cek deadline mendesak: {err_u}")
+
+
 def radar_pengingat_terjadwal():
-    """Background thread scheduler: memindai kalender V-Class setiap pukul 08:00 dan 19:00 WIB."""
+    """Background thread scheduler: radar harian 08:00 & 19:00 WIB, cek urgensi deadline 30 menit, dan keep-alive sesi 8 jam."""
     last_trigger_slot: tuple[int, int, int, int] | None = None
-    print("⏰ Radar pengingat proaktif aktif (Jadwal otomatis: 08:00 & 19:00 WIB).")
+    last_urgent_check_ts = 0.0
+    last_keepalive_ts = time.time()
+    print("⏰ Radar pengingat proaktif aktif (Jadwal: 08:00 & 19:00 WIB, Urgensi 30m, Keep-Alive 8j).")
 
     while True:
         try:
             now_wib = datetime.now(WIB)
+            now_ts = time.time()
             current_slot = (now_wib.year, now_wib.month, now_wib.day, now_wib.hour)
+            worker_sibuk = WORKER_THREAD is not None and WORKER_THREAD.is_alive()
 
             if (
                 BOT_STANDBY_ENABLED
@@ -1077,6 +1243,16 @@ def radar_pengingat_terjadwal():
                 except Exception as err_pindai:
                     print(f"⚠️ Radar otomatis mendapati kesalahan saat memindai: {err_pindai}")
 
+            # Cek urgensi deadline tiap 30 menit saat worker tidak sibuk
+            if BOT_STANDBY_ENABLED and not worker_sibuk and (now_ts - last_urgent_check_ts) >= 1800:
+                last_urgent_check_ts = now_ts
+                _cek_deadline_mendesak()
+
+            # Keep-alive sesi SSO setiap 8 jam saat worker tidak sibuk
+            if not worker_sibuk and (now_ts - last_keepalive_ts) >= 8 * 3600:
+                last_keepalive_ts = now_ts
+                _jalankan_keepalive_sesi()
+
         except Exception as e:
             print(f"⚠️ Kesalahan pada loop radar terjadwal: {e}")
 
@@ -1093,47 +1269,361 @@ def _mulai_worker_background(target_fn: Any, *args: Any) -> bool:
     return True
 
 
+def _buat_laporan_doctor() -> str:
+    """Menyusun laporan diagnostik kesehatan sistem bot (/doctor)."""
+    import platform
+
+    uptime_sec = max(0, int((datetime.now(WIB) - BOT_STARTED_AT).total_seconds()))
+    jam, sisa = divmod(uptime_sec, 3600)
+    menit, detik = divmod(sisa, 60)
+    uptime_str = f"{jam}j {menit}m {detik}d"
+
+    session_path = muat_session_file()
+    if session_path and os.path.exists(session_path):
+        try:
+            with open(session_path, encoding="utf-8") as f:
+                s_obj = json.load(f)
+            jml_cookie = len(s_obj.get("cookies") or [])
+            umur_jam = (time.time() - os.path.getmtime(session_path)) / 3600.0
+            sesi_info = f"✅ Ada ({jml_cookie} cookies, umur {umur_jam:.1f} jam)"
+        except Exception:
+            sesi_info = "⚠️ File ada tetapi gagal dibaca"
+    else:
+        sesi_info = "❌ Belum ada"
+
+    ringkasan = state.ambil_ringkasan_status()
+    db_str = ", ".join(f"{k}:{v}" for k, v in sorted(ringkasan.items())) if ringkasan else "kosong"
+    terbaru = state.ambil_aktivitas_terbaru(limit=3)
+    recent_lines = "\n".join(
+        f"  • [{r.get('activity_type')}/{r.get('status')}] {str(r.get('title') or r.get('activity_key'))[:40]}"
+        for r in terbaru
+    ) or "  • (Belum ada)"
+
+    tpl_list = [f for f in os.listdir("templates") if f.lower().endswith(".pptx")] if os.path.isdir("templates") else []
+    disk = shutil.disk_usage(".")
+    free_gb = disk.free / (1024 ** 3)
+    pw_path = os.getenv("PLAYWRIGHT_BROWSERS_PATH") or "(default)"
+    mode_tg = "Webhook" if (os.getenv("TELEGRAM_WEBHOOK_URL") or "").strip() else "Polling"
+
+    return (
+        "🩺 *DIAGNOSTIK SISTEM BOT (`/doctor`)*\n\n"
+        f"• *Uptime:* `{uptime_str}`\n"
+        f"• *OS / Python:* `{platform.system()} / Python {platform.python_version()}`\n"
+        f"• *Mode Telegram:* `{mode_tg}` | *Headless:* `{is_headless_mode()}`\n"
+        f"• *Playwright Path:* `{pw_path}`\n"
+        f"• *Sesi SSO (`session.json`):* {sesi_info}\n"
+        f"• *Template PPTX:* `{len(tpl_list)}` file ({', '.join(tpl_list) or '-'})\n"
+        f"• *Disk Kosong:* `{free_gb:.2f} GB`\n"
+        f"• *SQLite State:* `{db_str}`\n\n"
+        f"*Aktivitas Terakhir:*\n{recent_lines}"
+    )
+
+
 def _kirim_bantuan():
     """Mengirim daftar perintah kontrol bot V-Class ke Telegram."""
     status_reattempt = "ON" if REATTEMPT_MODE else "OFF"
     status_confirm = "ON" if is_confirm_before_submit_enabled() else "OFF"
     status_aktif = "AKTIF (ON)" if BOT_STANDBY_ENABLED else "NONAKTIF (OFF)"
     kirim_notif_telegram(
-        "🤖 *Bot V-Class Aktif 24/7 di Background (Tanpa Perlu Run VS Code)!*\n\n"
+        "🤖 *Bot V-Class Aktif 24/7 di Background!*\n\n"
         f"• Status Bot: `{status_aktif}`\n"
-        f"• Session File: `{SESSION_FILE}` | Guard: `history.json`\n"
+        f"• Session File: `{SESSION_FILE}` | Guard: `SQLite + history.json`\n"
         f"• Approval Sebelum Submit: `{status_confirm}` | Re-Attempt: `{status_reattempt}`\n"
-        "• Mode Media Preview: `Izin Manual (Anti-Spam Gambar/Video)`\n\n"
-        "*Aktivasi & Kontrol Langsung dari Telegram:*\n"
-        "• `/aktif` atau `/on` — Aktifkan bot langsung dari Telegram\n"
-        "• `/nonaktif` atau `/off` — Nonaktifkan sementara bot (tetap siaga di background)\n"
-        "• `/clear` — Bersihkan seluruh pesan bot & riwayat sampah di kolom chat\n"
-        "• `/preview` — Tampilkan gambar/video preview terakhir yang tertunda\n"
-        "• `/restart` — Restart proses bot dari Telegram\n"
+        "• Remote Session Update: Kirim file `session.json` langsung ke chat ini kapan saja.\n\n"
+        "*Perintah Telegram:*\n"
+        "• `/aktif` atau `/nonaktif` — Hidupkan/nonaktifkan siaga bot\n"
         "• `/kerjakan` — Pindai kalender & jalankan worker di background\n"
-        "• `/status` — Cek progres worker & statistik siklus real-time\n"
-        "• `/pause` — Jeda worker yang sedang berjalan\n"
-        "• `/resume` — Lanjutkan worker yang dijeda\n"
-        "• `/stop` — Hentikan worker dengan aman & kirim rekap\n"
-        "• `/cek` — Cek daftar tugas di kalender\n"
-        "• `/radar` — Pindai kalender secara manual\n"
-        "• `/draft <url>` — Buatkan draf PDF/PPTX untuk URL tugas upload tertentu\n"
+        "• `/cek` / `/radar` — Cek daftar tugas di kalender\n"
+        "• `/kursus` — Daftar seluruh mata kuliah aktif di `/my/`\n"
+        "• `/scanforum` — Pindai forum belum dibalas di seluruh mata kuliah\n"
+        "• `/absen` — Pindai & isi sesi absensi yang sedang terbuka\n"
+        "• `/forum <url>` — Buat draf balasan forum & posting atas izinmu\n"
+        "• `/draft <url>` — Buat draf PDF/DOCX/XLSX/PPTX/AUTO + revisi teks bebas\n"
+        "• `/status` / `/doctor` — Progres worker & diagnostik lengkap sistem\n"
+        "• `/pause`, `/resume`, `/stop`, `/restart`, `/clear`, `/preview`\n"
         "• `/reattempt on` / `/reattempt off` — Atur izin ulang kuis/tugas selesai"
     )
 
 
+def _proses_satu_update(update: dict[str, Any]):
+    """Memproses satu payload update Telegram (dipakai bersama oleh mode Polling & Webhook)."""
+    global LAST_UPDATE_ID, REATTEMPT_MODE, BOT_STANDBY_ENABLED
+    uid = update.get("update_id")
+    if isinstance(uid, int) and uid > LAST_UPDATE_ID:
+        LAST_UPDATE_ID = uid
+
+    jenis, nilai = ekstrak_aksi_dari_update(update, CHAT_ID)
+    if not jenis or not nilai:
+        return
+
+    if jenis == "document_session":
+        ok_ses, info_ses = unduh_dan_pasang_session_telegram(nilai)
+        ikon = "✅" if ok_ses else "❌"
+        kirim_notif_telegram(f"{ikon} *Remote Session Hot-Swap:*\n{info_ses}")
+        return
+
+    if jenis == "callback":
+        USER_REPLY_QUEUE.put(nilai)
+        return
+
+    cmd_low = nilai.strip().lower()
+    if cmd_low in ("/clear", "/bersih", "/cleanchat"):
+        cur_mid = update.get("message", {}).get("message_id")
+        jml_hapus = bersihkan_chat_telegram(upto_message_id=cur_mid)
+        kirim_notif_telegram(
+            f"🧹 *Kolom chat telah dibersihkan!* (`{jml_hapus}` pesan dihapus).\n"
+            "Ketik `/help` untuk melihat menu perintah atau `/kerjakan` untuk mulai."
+        )
+    elif cmd_low == "/preview":
+        if not kirim_media_tertunda_sekarang("latest"):
+            kirim_notif_telegram("ℹ️ Tidak ada preview gambar/video/audio yang sedang menunggu ditampilkan.")
+    elif cmd_low == "/doctor":
+        kirim_notif_telegram(_buat_laporan_doctor())
+    elif cmd_low in ("/start", "/help", "/aktif", "/on"):
+        BOT_STANDBY_ENABLED = True
+        _kirim_bantuan()
+    elif cmd_low in ("/nonaktif", "/off"):
+        BOT_STANDBY_ENABLED = False
+        if WORKER_CONTROL.request_stop():
+            USER_REPLY_QUEUE.put("STOP")
+        kirim_notif_telegram(
+            "🌙 *Bot V-Class Dinonaktifkan Sementara (`OFF`).*\n"
+            "Daemon tetap siaga di background — ketik `/aktif` atau `/on` kapan saja di Telegram untuk mengaktifkan kembali."
+        )
+    elif cmd_low == "/restart":
+        kirim_notif_telegram("🔄 *Me-restart layanan Bot V-Class...*")
+        if WORKER_CONTROL.request_stop():
+            USER_REPLY_QUEUE.put("STOP")
+        os._exit(0)
+    elif cmd_low == "/status":
+        status_bot = "🟢 AKTIF (ON)" if BOT_STANDBY_ENABLED else "🌙 NONAKTIF (OFF)"
+        ringkasan_db = state.ambil_ringkasan_status()
+        db_str = ", ".join(f"{k}:{v}" for k, v in sorted(ringkasan_db.items())) if ringkasan_db else "kosong"
+        kirim_notif_telegram(
+            f"• Mode Siaga Telegram: `{status_bot}`\n"
+            f"• State SQLite: `{db_str}`\n"
+            + WORKER_CONTROL.format_status_telegram()
+        )
+    elif not BOT_STANDBY_ENABLED:
+        kirim_notif_telegram("🌙 Bot sedang dalam mode *NONAKTIF*. Ketik `/aktif` atau `/on` di Telegram untuk mengaktifkannya terlebih dahulu.")
+    elif cmd_low == "/pause":
+        if WORKER_CONTROL.pause():
+            kirim_notif_telegram("⏸️ *Worker dijeda.* Kirim `/resume` untuk melanjutkan atau `/stop` untuk berhenti.")
+        else:
+            kirim_notif_telegram("ℹ️ Tidak ada worker aktif dalam status `RUNNING` untuk dijeda.")
+    elif cmd_low == "/resume":
+        if WORKER_CONTROL.resume():
+            kirim_notif_telegram("▶️ *Worker dilanjutkan!*")
+        else:
+            kirim_notif_telegram("ℹ️ Worker tidak sedang dijeda (`PAUSED`).")
+    elif cmd_low == "/stop":
+        if WORKER_CONTROL.request_stop():
+            USER_REPLY_QUEUE.put("STOP")
+            kirim_notif_telegram("🛑 Sinyal berhenti aman (`/stop`) dikirim ke worker. Menunggu penutupan & rekap akhir...")
+        else:
+            kirim_notif_telegram("ℹ️ Tidak ada worker yang sedang aktif.")
+    elif cmd_low in ("/reattempt", "/reattempt on", "/reattempt off"):
+        if cmd_low == "/reattempt on":
+            REATTEMPT_MODE = True
+            kirim_notif_telegram("🔄 *Mode Re-Attempt Diaktifkan (`ON`).*\nBot akan menanyakan izin `ULANG` / `SKIP` untuk kuis/tugas selesai.")
+        elif cmd_low == "/reattempt off":
+            REATTEMPT_MODE = False
+            kirim_notif_telegram("🔒 *Mode Re-Attempt Dimatikan (`OFF`).*\nBot wajib skip semua kuis/tugas yang sudah selesai.")
+        else:
+            status_reattempt = "ON" if REATTEMPT_MODE else "OFF"
+            kirim_notif_telegram(f"ℹ️ Mode Re-Attempt saat ini: `{status_reattempt}`.")
+    elif cmd_low == "/cek":
+        kirim_notif_telegram("🔍 Memindai kalender V-Class...")
+        try:
+            _, infos, ss = pindai_kalender()
+            if not infos:
+                kirim_notif_telegram("✅ Tidak ada tenggat tugas/kuis aktif yang lolos filter di kalender.", ss)
+            else:
+                laporan = (
+                    f"🔔 *Ditemukan {len(infos)} Tugas/Kuis Mendatang:*\n\n"
+                    + "\n\n".join(f"{i}. {info}" for i, info in enumerate(infos, 1))
+                    + "\n\nKetik `/kerjakan` untuk mulai memprosesnya."
+                )
+                kirim_notif_telegram(laporan, ss)
+        except Exception as err_cek:
+            kirim_notif_telegram(f"⚠️ Gagal memindai kalender: `{err_cek}`", "output/kalender_tugas.png")
+    elif cmd_low == "/radar":
+        kirim_notif_telegram("📡 *Radar Manual:* Memindai kalender V-Class sekarang...")
+        try:
+            _, infos, ss = pindai_kalender()
+            if not infos:
+                kirim_notif_telegram("✅ Tidak ada tenggat tugas/kuis aktif yang lolos filter.", ss)
+            else:
+                laporan = (
+                    f"🔔 *[HASIL RADAR PENGINGAT]*\n\n"
+                    f"Ditemukan {len(infos)} Tugas/Kuis Mendatang:\n\n"
+                    + "\n\n".join(f"{i}. {info}" for i, info in enumerate(infos, 1))
+                    + "\n\nKetik `/kerjakan` untuk mulai memprosesnya."
+                )
+                kirim_notif_telegram(laporan, ss)
+        except Exception as err_rad:
+            kirim_notif_telegram(f"⚠️ Gagal radar manual: `{err_rad}`", "output/kalender_tugas.png")
+    elif cmd_low == "/kerjakan":
+        if WORKER_THREAD is not None and WORKER_THREAD.is_alive():
+            kirim_notif_telegram("⚠️ Worker masih berjalan! Cek dengan `/status`, jeda dengan `/pause`, atau hentikan dengan `/stop`.")
+            return
+        kirim_notif_telegram("🚀 Memindai kalender V-Class dan menyiapkan worker background...")
+        try:
+            items, _ = pindai_kalender_lengkap()
+            if not items:
+                kirim_notif_telegram("✅ Tidak ada tugas/kuis yang perlu diproses.")
+            else:
+                _mulai_worker_background(proses_tugas, items, WORKER_CONTROL)
+        except Exception as err_k:
+            kirim_notif_telegram(f"⚠️ Gagal memulai worker: `{err_k}`")
+    elif cmd_low.startswith("/draft "):
+        url_target = nilai.strip()[7:].strip()
+        if not url_target.startswith("http"):
+            kirim_notif_telegram("⚠️ Format: `/draft https://v-class.gunadarma.ac.id/mod/assign/view.php?id=...`")
+        elif WORKER_THREAD is not None and WORKER_THREAD.is_alive():
+            kirim_notif_telegram("⚠️ Worker masih berjalan! Tunggu selesai atau hentikan dulu dengan `/stop`.")
+        else:
+            _mulai_worker_background(proses_draft_tugas_url, url_target, WORKER_CONTROL)
+    elif cmd_low == "/kursus":
+        if WORKER_THREAD is not None and WORKER_THREAD.is_alive():
+            kirim_notif_telegram("⚠️ Worker masih berjalan! Tunggu selesai atau hentikan dulu dengan `/stop`.")
+        else:
+            _mulai_worker_background(scanner.jalankan_scan_kursus, "courses", None, WORKER_CONTROL)
+    elif cmd_low == "/scanforum":
+        if WORKER_THREAD is not None and WORKER_THREAD.is_alive():
+            kirim_notif_telegram("⚠️ Worker masih berjalan! Tunggu selesai atau hentikan dulu dengan `/stop`.")
+        else:
+            _mulai_worker_background(scanner.jalankan_scan_kursus, "forum", None, WORKER_CONTROL)
+    elif cmd_low == "/absen":
+        if WORKER_THREAD is not None and WORKER_THREAD.is_alive():
+            kirim_notif_telegram("⚠️ Worker masih berjalan! Tunggu selesai atau hentikan dulu dengan `/stop`.")
+        else:
+            _mulai_worker_background(
+                scanner.jalankan_scan_kursus,
+                "attendance",
+                lambda: tunggu_balasan(control=WORKER_CONTROL, bersihkan_dulu=False),
+                WORKER_CONTROL,
+            )
+    elif cmd_low.startswith("/forum "):
+        url_forum = nilai.strip()[7:].strip()
+        if not url_forum.startswith("http"):
+            kirim_notif_telegram("⚠️ Format: `/forum https://v-class.gunadarma.ac.id/mod/forum/view.php?id=...`")
+        elif WORKER_THREAD is not None and WORKER_THREAD.is_alive():
+            kirim_notif_telegram("⚠️ Worker masih berjalan! Tunggu selesai atau hentikan dulu dengan `/stop`.")
+        else:
+            _mulai_worker_background(
+                proses_forum_url,
+                url_forum,
+                lambda: tunggu_balasan(control=WORKER_CONTROL, bersihkan_dulu=False, preserve_raw=True),
+                WORKER_CONTROL,
+                REATTEMPT_MODE,
+            )
+    else:
+        # Teruskan balasan teks non-perintah apa adanya (mendukung instruksi revisi teks bebas & tombol aksi)
+        USER_REPLY_QUEUE.put(nilai.strip())
+
+
+def _jalankan_webhook_server(webhook_url: str, port: int, secret_token: str = ""):
+    """Menjalankan HTTP webhook server Telegram (untuk reverse proxy Caddy di bot.apantad.cv)."""
+    payload_set: dict[str, Any] = {
+        "url": webhook_url,
+        "drop_pending_updates": True,
+    }
+    if secret_token:
+        payload_set["secret_token"] = secret_token
+
+    try:
+        res_wh = TELEGRAM_HTTP.post(
+            f"https://api.telegram.org/bot{TOKEN}/setWebhook",
+            data=payload_set,
+            timeout=15,
+        ).json()
+        print(f"🌐 Telegram setWebhook ({webhook_url}): {res_wh}")
+    except Exception as err_wh:
+        print(f"⚠️ Gagal mendaftarkan webhook Telegram: {err_wh}")
+
+    class _WebhookHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.rstrip("/") in ("", "/health"):
+                body = json.dumps({"status": "ok", "mode": "webhook"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            if self.path.rstrip("/") not in ("", "/webhook"):
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            if secret_token:
+                header_secret = self.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+                if header_secret != secret_token:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length) if length > 0 else b"{}"
+                update_obj = json.loads(raw_body.decode("utf-8"))
+                threading.Thread(
+                    target=_proses_satu_update,
+                    args=(update_obj,),
+                    daemon=True,
+                ).start()
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"OK")
+            except Exception as err_post:
+                print(f"⚠️ Error memproses webhook POST: {err_post}")
+                self.send_response(400)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: Any):
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _WebhookHandler)
+    print(f"🚀 Webhook server mendengarkan di 0.0.0.0:{port} (target: {webhook_url})")
+    server.serve_forever()
+
+
 def jalankan_listener():
-    """Menjalankan listener Telegram tunggal yang non-blocking terhadap worker & mendukung tombol inline."""
+    """Menjalankan listener Telegram tunggal (Webhook jika TELEGRAM_WEBHOOK_URL diset, atau Polling)."""
     global LAST_UPDATE_ID, REATTEMPT_MODE, LISTENER_ACTIVE, BOT_STANDBY_ENABLED
     if not _kunci_instance_tunggal():
         print("ℹ️ Instance bot_telegram.py sudah berjalan di background. Keluar agar tidak duplikat.")
         sys.exit(2)
 
     if not muat_session_file():
-        print("ℹ️ Sesi login lokal belum ada. Bot akan mencoba auto re-login jika kredensial .env tersedia.")
+        print("ℹ️ Sesi login lokal belum ada. Bot akan mencoba auto re-login jika session.json tersedia.")
 
     thread_radar = threading.Thread(target=radar_pengingat_terjadwal, daemon=True)
     thread_radar.start()
+
+    webhook_url = (os.getenv("TELEGRAM_WEBHOOK_URL") or "").strip()
+    if webhook_url:
+        LISTENER_ACTIVE = True
+        _kirim_bantuan()
+        webhook_port = int(os.getenv("WEBHOOK_PORT", "8080"))
+        webhook_secret = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip()
+        _jalankan_webhook_server(webhook_url, webhook_port, webhook_secret)
+        return
+
+    # Mode Polling: pastikan webhook lama dihapus agar getUpdates tidak konflik
+    try:
+        TELEGRAM_HTTP.post(
+            f"https://api.telegram.org/bot{TOKEN}/deleteWebhook",
+            data={"drop_pending_updates": False},
+            timeout=10,
+        )
+    except Exception:
+        pass
 
     bersihkan_antrean_chat()
     LISTENER_ACTIVE = True
@@ -1148,128 +1638,7 @@ def jalankan_listener():
             ).json()
 
             for update in res.get("result", []):
-                LAST_UPDATE_ID = update["update_id"]
-                jenis, nilai = ekstrak_aksi_dari_update(update, CHAT_ID)
-                if not jenis or not nilai:
-                    continue
-
-                if jenis == "callback":
-                    USER_REPLY_QUEUE.put(nilai)
-                    continue
-
-                cmd_low = nilai.strip().lower()
-                if cmd_low in ("/clear", "/bersih", "/cleanchat"):
-                    cur_mid = update.get("message", {}).get("message_id")
-                    jml_hapus = bersihkan_chat_telegram(upto_message_id=cur_mid)
-                    kirim_notif_telegram(
-                        f"🧹 *Kolom chat telah dibersihkan!* (`{jml_hapus}` pesan dihapus).\n"
-                        "Ketik `/help` untuk melihat menu perintah atau `/kerjakan` untuk mulai."
-                    )
-                elif cmd_low == "/preview":
-                    if not kirim_media_tertunda_sekarang("latest"):
-                        kirim_notif_telegram("ℹ️ Tidak ada preview gambar/video/audio yang sedang menunggu ditampilkan.")
-                elif cmd_low in ("/start", "/help", "/aktif", "/on"):
-                    BOT_STANDBY_ENABLED = True
-                    _kirim_bantuan()
-                elif cmd_low in ("/nonaktif", "/off"):
-                    BOT_STANDBY_ENABLED = False
-                    if WORKER_CONTROL.request_stop():
-                        USER_REPLY_QUEUE.put("STOP")
-                    kirim_notif_telegram(
-                        "🌙 *Bot V-Class Dinonaktifkan Sementara (`OFF`).*\n"
-                        "Daemon tetap siaga di background Windows — ketik `/aktif` atau `/on` kapan saja di Telegram untuk mengaktifkan kembali tanpa perlu membuka VS Code."
-                    )
-                elif cmd_low == "/restart":
-                    kirim_notif_telegram("🔄 *Me-restart layanan Bot V-Class di background...*")
-                    if WORKER_CONTROL.request_stop():
-                        USER_REPLY_QUEUE.put("STOP")
-                    sys.exit(0)
-                elif cmd_low == "/status":
-                    status_bot = "🟢 AKTIF (ON)" if BOT_STANDBY_ENABLED else "🌙 NONAKTIF (OFF)"
-                    kirim_notif_telegram(f"• Mode Siaga Telegram: `{status_bot}`\n" + WORKER_CONTROL.format_status_telegram())
-                elif not BOT_STANDBY_ENABLED:
-                    kirim_notif_telegram("🌙 Bot sedang dalam mode *NONAKTIF*. Ketik `/aktif` atau `/on` di Telegram untuk mengaktifkannya terlebih dahulu.")
-                elif cmd_low == "/pause":
-                    if WORKER_CONTROL.pause():
-                        kirim_notif_telegram("⏸️ *Worker dijeda.* Kirim `/resume` untuk melanjutkan atau `/stop` untuk berhenti.")
-                    else:
-                        kirim_notif_telegram("ℹ️ Tidak ada worker aktif dalam status `RUNNING` untuk dijeda.")
-                elif cmd_low == "/resume":
-                    if WORKER_CONTROL.resume():
-                        kirim_notif_telegram("▶️ *Worker dilanjutkan!*")
-                    else:
-                        kirim_notif_telegram("ℹ️ Worker tidak sedang dijeda (`PAUSED`).")
-                elif cmd_low == "/stop":
-                    if WORKER_CONTROL.request_stop():
-                        USER_REPLY_QUEUE.put("STOP")
-                        kirim_notif_telegram("🛑 Sinyal berhenti aman (`/stop`) dikirim ke worker. Menunggu penutupan & rekap akhir...")
-                    else:
-                        kirim_notif_telegram("ℹ️ Tidak ada worker yang sedang aktif.")
-                elif cmd_low in ("/reattempt", "/reattempt on", "/reattempt off"):
-                    if cmd_low == "/reattempt on":
-                        REATTEMPT_MODE = True
-                        kirim_notif_telegram("🔄 *Mode Re-Attempt Diaktifkan (`ON`).*\nBot akan menanyakan izin `ULANG` / `SKIP` untuk kuis/tugas selesai.")
-                    elif cmd_low == "/reattempt off":
-                        REATTEMPT_MODE = False
-                        kirim_notif_telegram("🔒 *Mode Re-Attempt Dimatikan (`OFF`).*\nBot wajib skip semua kuis/tugas yang sudah selesai.")
-                    else:
-                        status_reattempt = "ON" if REATTEMPT_MODE else "OFF"
-                        kirim_notif_telegram(f"ℹ️ Mode Re-Attempt saat ini: `{status_reattempt}`.")
-                elif cmd_low == "/cek":
-                    kirim_notif_telegram("🔍 Memindai kalender V-Class...")
-                    try:
-                        _, infos, ss = pindai_kalender()
-                        if not infos:
-                            kirim_notif_telegram("✅ Tidak ada tenggat tugas/kuis aktif yang lolos filter di kalender.", ss)
-                        else:
-                            laporan = (
-                                f"🔔 *Ditemukan {len(infos)} Tugas/Kuis Mendatang:*\n\n"
-                                + "\n\n".join(f"{i}. {info}" for i, info in enumerate(infos, 1))
-                                + "\n\nKetik `/kerjakan` untuk mulai memprosesnya."
-                            )
-                            kirim_notif_telegram(laporan, ss)
-                    except Exception as err_cek:
-                        kirim_notif_telegram(f"⚠️ Gagal memindai kalender: `{err_cek}`", "output/kalender_tugas.png")
-                elif cmd_low == "/radar":
-                    kirim_notif_telegram("📡 *Radar Manual:* Memindai kalender V-Class sekarang...")
-                    try:
-                        _, infos, ss = pindai_kalender()
-                        if not infos:
-                            kirim_notif_telegram("✅ Tidak ada tenggat tugas/kuis aktif yang lolos filter.", ss)
-                        else:
-                            laporan = (
-                                f"🔔 *[HASIL RADAR PENGINGAT]*\n\n"
-                                f"Ditemukan {len(infos)} Tugas/Kuis Mendatang:\n\n"
-                                + "\n\n".join(f"{i}. {info}" for i, info in enumerate(infos, 1))
-                                + "\n\nKetik `/kerjakan` untuk mulai memprosesnya."
-                            )
-                            kirim_notif_telegram(laporan, ss)
-                    except Exception as err_rad:
-                        kirim_notif_telegram(f"⚠️ Gagal radar manual: `{err_rad}`", "output/kalender_tugas.png")
-                elif cmd_low == "/kerjakan":
-                    if WORKER_THREAD is not None and WORKER_THREAD.is_alive():
-                        kirim_notif_telegram("⚠️ Worker masih berjalan! Cek dengan `/status`, jeda dengan `/pause`, atau hentikan dengan `/stop`.")
-                        continue
-                    kirim_notif_telegram("🚀 Memindai kalender V-Class dan menyiapkan worker background...")
-                    try:
-                        items, _ = pindai_kalender_lengkap()
-                        if not items:
-                            kirim_notif_telegram("✅ Tidak ada tugas/kuis yang perlu diproses.")
-                        else:
-                            _mulai_worker_background(proses_tugas, items, WORKER_CONTROL)
-                    except Exception as err_k:
-                        kirim_notif_telegram(f"⚠️ Gagal memulai worker: `{err_k}`")
-                elif cmd_low.startswith("/draft "):
-                    url_target = nilai.strip()[7:].strip()
-                    if not url_target.startswith("http"):
-                        kirim_notif_telegram("⚠️ Format: `/draft https://v-class.gunadarma.ac.id/mod/assign/view.php?id=...`")
-                    elif WORKER_THREAD is not None and WORKER_THREAD.is_alive():
-                        kirim_notif_telegram("⚠️ Worker masih berjalan! Tunggu selesai atau hentikan dulu dengan `/stop`.")
-                    else:
-                        _mulai_worker_background(proses_draft_tugas_url, url_target, WORKER_CONTROL)
-                else:
-                    # Teruskan balasan teks non-perintah (MULAI, SUBMIT, BATAL, SKIP, ULANG, PDF, PPTX) ke worker
-                    USER_REPLY_QUEUE.put(nilai.strip().upper())
+                _proses_satu_update(update)
 
         except Exception as e:
             kirim_notif_telegram(f"⚠️ Bot mengalami gangguan sementara: `{str(e)}` — mencoba pulih otomatis...")

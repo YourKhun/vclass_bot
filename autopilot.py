@@ -9,6 +9,7 @@ from playwright.sync_api import sync_playwright
 from generator import (
     buat_pdf_tugas,
     buat_pptx_dari_template,
+    generate_dokumen_tugas,
 )
 from main import (
     TELEGRAM_HTTP,
@@ -32,6 +33,7 @@ from worker import (
     cek_sudah_di_history,
     ekstrak_metadata_aktivitas,
     get_brave_path,
+    launch_chromium_browser,
     is_confirm_before_submit_enabled,
     is_reattempt_mode_enabled,
     jeda_acak,
@@ -327,16 +329,28 @@ def eksekusi_upload_via_telegram(
     url_aktivitas: str = "",
     kursus: str = "",
 ):
-    """Menanyakan format (PDF/PPTX) lewat Telegram, mengirim preview, dan submit jika disetujui."""
+    """Menanyakan format (PDF/DOCX/XLSX/PPTX/AUTO) lewat Telegram, mengirim preview, dan submit jika disetujui."""
     instruksi_el = page.locator("#intro, .activity-description")
     instruksi = instruksi_el.inner_text().strip() if instruksi_el.count() > 0 else page.title()
 
-    kirim_notif_telegram(
+    kirim_notif_dengan_tombol(
         f"📄 *Ditemukan Tugas Upload File:*\n_{page.title()}_\n\n"
-        "Balas chat ini dengan ketik *PDF* atau *PPTX* untuk membuat drafnya (atau ketik *SKIP* untuk melewati)."
+        "Pilih format (*PDF / DOCX / XLSX / PPTX / AUTO*) atau *SKIP* untuk melewati.",
+        [
+            [
+                {"text": "📄 PDF", "callback_data": "ACTION_PDF"},
+                {"text": "📝 DOCX", "callback_data": "ACTION_DOCX"},
+                {"text": "📊 XLSX", "callback_data": "ACTION_XLSX"},
+            ],
+            [
+                {"text": "📽️ PPTX", "callback_data": "ACTION_PPTX"},
+                {"text": "🤖 AUTO", "callback_data": "ACTION_AUTO"},
+                {"text": "⏭️ SKIP", "callback_data": "ACTION_SKIP"},
+            ],
+        ],
     )
     pilihan = tunggu_balasan_telegram()
-    if pilihan not in ["PDF", "PPTX"]:
+    if pilihan not in ["PDF", "DOCX", "XLSX", "PPTX", "AUTO"]:
         kirim_notif_telegram("⏭️ Tugas dilewati.")
         return
 
@@ -345,19 +359,19 @@ def eksekusi_upload_via_telegram(
     if not konteks_materi and context:
         konteks_materi = ambil_konteks_materi_pertemuan(page, context)
 
-    data_konten = susun_materi_dokumen(instruksi, format_file, konteks_materi=konteks_materi)
-
-    if format_file == "pptx":
-        template_file = "templates/template_kuliah.pptx"
-        if not os.path.exists(template_file):
-            kirim_notif_telegram("❌ File `templates/template_kuliah.pptx` tidak ditemukan di folder proyek.")
-            return
-        file_hasil = buat_pptx_dari_template(template_file, data_konten["slides"], data_konten["judul_file"])
-    else:
-        file_hasil = buat_pdf_tugas(data_konten["judul_dokumen"], data_konten["isi_lengkap"], data_konten["nama_file"])
+    try:
+        file_hasil, fmt_aktual, _ = generate_dokumen_tugas(
+            instruksi_tugas=instruksi,
+            format_file=format_file,
+            konteks_materi=konteks_materi,
+            judul=page.title(),
+        )
+    except FileNotFoundError as err_tpl:
+        kirim_notif_telegram(f"❌ {err_tpl}")
+        return
 
     kirim_notif_dengan_tombol(
-        f"📎 *PREVIEW DRAF ({pilihan}) SUDAH JADI!*\n\n"
+        f"📎 *PREVIEW DRAF ({fmt_aktual.upper()}) SUDAH JADI!*\n\n"
         "Silakan periksa file terlampir. Klik *[✅ Submit]* atau balas *SUBMIT*, atau *[❌ Batal]*.",
         [[{"text": "✅ Submit", "callback_data": "ACTION_SUBMIT"}, {"text": "❌ Batal", "callback_data": "ACTION_BATAL"}]],
         file_path=file_hasil,
@@ -404,7 +418,7 @@ def jalankan_autopilot():
     reattempt_aktif = is_reattempt_mode_enabled()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path=get_brave_path(), headless=False, slow_mo=50)
+        browser = launch_chromium_browser(p, slow_mo=50)
         session_path = muat_session_file()
         context = browser.new_context(storage_state=session_path) if session_path else browser.new_context()
         page = context.new_page()

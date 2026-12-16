@@ -7,10 +7,16 @@ from io import BytesIO
 from typing import Any
 
 from dotenv import load_dotenv
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.shared import Pt
 from fpdf import FPDF, XPos, YPos
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 from pptx import Presentation
 
 load_dotenv()
@@ -349,8 +355,13 @@ def _ekstrak_json_dari_respons(teks_respons: str) -> dict[str, Any]:
     raise ValueError(f"Respons AI bukan JSON objek yang valid: {teks[:200]}")
 
 
-def susun_materi_dokumen(instruksi_tugas: str, format_file: str, konteks_materi: str = "") -> dict[str, Any]:
-    """Menyusun struktur konten PDF atau PPTX dengan gaya bahasa mahasiswa natural dan konteks modul dosen."""
+def susun_materi_dokumen(
+    instruksi_tugas: str,
+    format_file: str,
+    konteks_materi: str = "",
+    catatan_revisi: str = "",
+) -> dict[str, Any]:
+    """Menyusun struktur konten PDF/DOCX/XLSX/PPTX dengan gaya bahasa mahasiswa natural dan konteks modul dosen."""
     konteks_teks = ""
     if konteks_materi:
         konteks_teks = (
@@ -362,7 +373,8 @@ def susun_materi_dokumen(instruksi_tugas: str, format_file: str, konteks_materi:
     npm = os.getenv("NPM", "mahasiswa")
     kelas = os.getenv("KELAS", "kelas")
 
-    if format_file == "pptx":
+    fmt = (format_file or "pdf").strip().lower()
+    if fmt == "pptx":
         prompt = f"""
         Berdasarkan instruksi tugas berikut dan materi modul dosen terlampir, susun materi presentasi (5-6 slide) dalam format JSON murni.
         {konteks_teks}
@@ -376,6 +388,53 @@ def susun_materi_dokumen(instruksi_tugas: str, format_file: str, konteks_materi:
                 {{"judul": "Judul Utama Presentasi", "poin": ""}},
                 {{"judul": "Latar Belakang / Pendahuluan", "poin": "- Poin 1\\n- Poin 2\\n- Poin 3"}},
                 {{"judul": "Pembahasan Utama", "poin": "- Poin analisis 1\\n- Poin analisis 2"}}
+            ]
+        }}
+        """
+    elif fmt == "docx":
+        prompt = f"""
+        Berdasarkan instruksi tugas berikut dan materi modul dosen terlampir, susun draf dokumen Word terstruktur dalam format JSON murni.
+        {konteks_teks}
+        Instruksi Tugas:
+        {instruksi_tugas}
+
+        Format output WAJIB JSON valid seperti ini tanpa markdown ```json:
+        {{
+            "judul_dokumen": "Judul Tugas yang Relevan",
+            "nama_file": "Tugas_{npm}_{kelas}.docx",
+            "sub_bagian": [
+                {{"judul": "1. Pendahuluan", "isi": "Paragraf pendahuluan yang natural dan relevan..."}},
+                {{"judul": "2. Pembahasan", "isi": "Paragraf analisis mendalam berbasis materi dosen..."}},
+                {{"judul": "3. Kesimpulan", "isi": "Ringkasan kesimpulan yang jelas..."}}
+            ],
+            "isi_lengkap": "Teks lengkap gabungan jika diperlukan."
+        }}
+        """
+    elif fmt == "xlsx":
+        prompt = f"""
+        Berdasarkan instruksi tugas berikut dan materi modul dosen terlampir, susun data spreadsheet Excel dengan rumus Excel sungguhan dalam format JSON murni.
+        CATATAN PENTING KOORDINAT SEL:
+        - Baris 1 = Judul dokumen, Baris 2 = Identitas mahasiswa, Baris 3 = Kosong, Baris 4 = Header tabel (Kolom A, B, C, ...).
+        - Baris data PERTAMA dimulai di Baris 5 (misalnya A5, B5, C5...).
+        - Gunakan rumus Excel sungguhan diawali '=' seperti =B5*C5, =SUM(D5:D8), =AVERAGE(B5:B8) pada kolom hasil/ringkasan dengan koordinat baris yang tepat.
+        {konteks_teks}
+        Instruksi Tugas:
+        {instruksi_tugas}
+
+        Format output WAJIB JSON valid seperti ini tanpa markdown ```json:
+        {{
+            "judul_dokumen": "Judul Spreadsheet Tugas",
+            "nama_file": "Tugas_{npm}_{kelas}.xlsx",
+            "sheets": [
+                {{
+                    "nama": "Analisis_Data",
+                    "headers": ["No", "Komponen", "Nilai A", "Nilai B", "Total"],
+                    "rows": [
+                        [1, "Item 1", 100, 200, "=C5+D5"],
+                        [2, "Item 2", 150, 250, "=C6+D6"]
+                    ],
+                    "summary_row": ["", "TOTAL", "=SUM(C5:C6)", "=SUM(D5:D6)", "=SUM(E5:E6)"]
+                }}
             ]
         }}
         """
@@ -393,6 +452,9 @@ def susun_materi_dokumen(instruksi_tugas: str, format_file: str, konteks_materi:
             "isi_lengkap": "Paragraf pembahasan lengkap yang mengalir natural seperti tulisan mahasiswa..."
         }}
         """
+
+    if catatan_revisi:
+        prompt += f"\n\nINSTRUKSI REVISI PENGGUNA (WAJIB DIIKUTI):\n{catatan_revisi.strip()}\n"
 
     teks_respons = panggil_gemini_dengan_fallback(
         prompt=prompt,
@@ -596,3 +658,234 @@ def buat_pptx_dari_template(template_path: str, data_slides: list[dict[str, Any]
     output_path = os.path.join("output", nama_aman)
     prs.save(output_path)
     return output_path
+
+
+def buat_docx_tugas(
+    judul: str,
+    isi_teks: str,
+    nama_file: str,
+    sub_bagian: list[dict[str, Any]] | None = None,
+) -> str:
+    """Membuat dokumen Word (.docx) rapi dengan judul, identitas mahasiswa, dan isi terstruktur."""
+    os.makedirs("output", exist_ok=True)
+    doc = Document()
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(11)
+
+    p_judul = doc.add_paragraph()
+    p_judul.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run_judul = p_judul.add_run((judul or "Tugas Kuliah").strip())
+    run_judul.bold = True
+    run_judul.font.size = Pt(14)
+
+    identitas = (
+        f"Nama: {os.getenv('NAMA_MAHASISWA', '-')} | "
+        f"NPM: {os.getenv('NPM', '-')} | "
+        f"Kelas: {os.getenv('KELAS', '-')} | "
+        f"Absen: {os.getenv('ABSEN', '-')}"
+    )
+    p_id = doc.add_paragraph()
+    p_id.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run_id = p_id.add_run(identitas)
+    run_id.font.size = Pt(10)
+
+    doc.add_paragraph("─" * 50)
+
+    if sub_bagian and isinstance(sub_bagian, list):
+        for bag in sub_bagian:
+            if not isinstance(bag, dict):
+                continue
+            sub_judul = str(bag.get("judul", "")).strip()
+            sub_isi = str(bag.get("isi", "")).strip()
+            if sub_judul:
+                doc.add_heading(sub_judul, level=2)
+            for paragraf in sub_isi.split("\n"):
+                baris = paragraf.strip()
+                if not baris:
+                    continue
+                if baris.startswith(("- ", "* ")):
+                    doc.add_paragraph(baris[2:].strip(), style="List Bullet")
+                else:
+                    doc.add_paragraph(baris)
+    else:
+        for baris_raw in (isi_teks or "").splitlines():
+            baris = baris_raw.strip()
+            if not baris:
+                continue
+            if baris.startswith("### "):
+                doc.add_heading(baris[4:].strip(), level=3)
+            elif baris.startswith("## "):
+                doc.add_heading(baris[3:].strip(), level=2)
+            elif baris.startswith("# "):
+                doc.add_heading(baris[2:].strip(), level=1)
+            elif baris.startswith(("- ", "* ")):
+                doc.add_paragraph(baris[2:].strip(), style="List Bullet")
+            else:
+                doc.add_paragraph(baris)
+
+    nama_aman = _sanitasi_nama_file(nama_file, ".docx")
+    output_path = os.path.join("output", nama_aman)
+    doc.save(output_path)
+    return output_path
+
+
+def buat_xlsx_tugas(
+    judul: str,
+    sheets: list[dict[str, Any]],
+    nama_file: str,
+) -> str:
+    """Membuat workbook Excel (.xlsx) dengan styling tabel dan dukungan rumus Excel sungguhan (=SUM, dll.)."""
+    os.makedirs("output", exist_ok=True)
+    wb = Workbook()
+    # Hapus sheet default setelah sheet baru dibuat
+    sheet_list = sheets if sheets else [{"nama": "Data", "headers": ["Keterangan", "Nilai"], "rows": [["Data Kosong", 0]]}]
+
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    summary_fill = PatternFill(start_color="E8EEF5", end_color="E8EEF5", fill_type="solid")
+    header_font = Font(bold=True, color="FFFFFF", size=11)
+    title_font = Font(bold=True, size=13, color="1F4E78")
+    bold_font = Font(bold=True, size=10)
+    thin_side = Side(style="thin", color="BFBFBF")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    for idx_sheet, sh_data in enumerate(sheet_list):
+        raw_name = str(sh_data.get("nama") or f"Sheet{idx_sheet + 1}")
+        clean_name = re.sub(r'[\\/*?:\[\]]', "_", raw_name).strip()[:31] or f"Sheet{idx_sheet + 1}"
+        ws = wb.active if idx_sheet == 0 else wb.create_sheet(title=clean_name)
+        if idx_sheet == 0:
+            ws.title = clean_name
+
+        headers = list(sh_data.get("headers") or [])
+        rows = list(sh_data.get("rows") or [])
+        summary_row = sh_data.get("summary_row")
+        num_cols = max(len(headers), max((len(r) for r in rows), default=1), 2)
+
+        # Baris 1: Judul
+        ws.cell(row=1, column=1, value=judul or clean_name).font = title_font
+        if num_cols > 1:
+            ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=num_cols)
+
+        # Baris 2: Identitas mahasiswa
+        identitas = (
+            f"Nama: {os.getenv('NAMA_MAHASISWA', '-')} | "
+            f"NPM: {os.getenv('NPM', '-')} | "
+            f"Kelas: {os.getenv('KELAS', '-')} | "
+            f"Absen: {os.getenv('ABSEN', '-')}"
+        )
+        ws.cell(row=2, column=1, value=identitas).font = Font(italic=True, size=10)
+        if num_cols > 1:
+            ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=num_cols)
+
+        # Baris 4: Header
+        if headers:
+            for col_idx, h_val in enumerate(headers, start=1):
+                c = ws.cell(row=4, column=col_idx, value=str(h_val))
+                c.fill = header_fill
+                c.font = header_font
+                c.alignment = Alignment(horizontal="center", vertical="center")
+                c.border = cell_border
+
+        # Baris 5+: Data
+        current_row = 5
+        for row_vals in rows:
+            for col_idx, val in enumerate(row_vals, start=1):
+                cell = ws.cell(row=current_row, column=col_idx, value=val)
+                cell.border = cell_border
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    cell.number_format = "#,##0.##"
+                elif isinstance(val, str) and val.startswith("="):
+                    cell.number_format = "#,##0.##"
+            current_row += 1
+
+        if isinstance(summary_row, list) and summary_row:
+            for col_idx, val in enumerate(summary_row, start=1):
+                cell = ws.cell(row=current_row, column=col_idx, value=val)
+                cell.fill = summary_fill
+                cell.font = bold_font
+                cell.border = cell_border
+                if isinstance(val, (int, float)) or (isinstance(val, str) and val.startswith("=")):
+                    cell.number_format = "#,##0.##"
+
+        # Auto-lebar kolom
+        for col_idx in range(1, num_cols + 1):
+            col_letter = get_column_letter(col_idx)
+            max_len = 10
+            for r_idx in range(4, current_row + 1):
+                val = ws.cell(row=r_idx, column=col_idx).value
+                if val is not None:
+                    max_len = max(max_len, min(len(str(val)) + 3, 45))
+            ws.column_dimensions[col_letter].width = max_len
+
+    nama_aman = _sanitasi_nama_file(nama_file, ".xlsx")
+    output_path = os.path.join("output", nama_aman)
+    wb.save(output_path)
+    return output_path
+
+
+def deteksi_format_dokumen(instruksi_tugas: str, judul: str = "") -> str:
+    """Router penentu format dokumen otomatis (xlsx / pptx / docx / pdf) berdasarkan teks instruksi."""
+    gabung = f"{judul or ''} {instruksi_tugas or ''}".lower()
+
+    if any(k in gabung for k in ("excel", ".xlsx", "spreadsheet", "neraca", "jurnal", "laba rugi", "tabel perhitungan", "kasus angka", "rumus")):
+        return "xlsx"
+    if any(k in gabung for k in ("ppt", ".pptx", "powerpoint", "presentasi", "slide", "deck")):
+        return "pptx"
+    if any(k in gabung for k in ("word", ".docx", "dokumen word", "ms word")):
+        return "docx"
+    return "pdf"
+
+
+def generate_dokumen_tugas(
+    instruksi_tugas: str,
+    format_file: str = "auto",
+    konteks_materi: str = "",
+    judul: str = "",
+    template_pptx: str = "templates/template_kuliah.pptx",
+    catatan_revisi: str = "",
+) -> tuple[str, str, dict[str, Any]]:
+    """Router terpadu untuk menyusun konten via Gemini dan merender file PDF, DOCX, XLSX, atau PPTX."""
+    fmt = (format_file or "auto").strip().lower()
+    if fmt == "auto":
+        fmt = deteksi_format_dokumen(instruksi_tugas, judul=judul)
+    if fmt not in {"pdf", "docx", "xlsx", "pptx"}:
+        fmt = "pdf"
+
+    if fmt == "pptx" and not os.path.exists(template_pptx):
+        raise FileNotFoundError(f"Template PPTX tidak ditemukan: {template_pptx}")
+
+    data_konten = susun_materi_dokumen(
+        instruksi_tugas,
+        fmt,
+        konteks_materi=konteks_materi,
+        catatan_revisi=catatan_revisi,
+    )
+
+    if fmt == "pptx":
+        file_hasil = buat_pptx_dari_template(
+            template_pptx,
+            data_konten.get("slides") or [],
+            str(data_konten.get("judul_file") or f"Tugas_{os.getenv('NPM', 'VClass')}.pptx"),
+        )
+    elif fmt == "docx":
+        file_hasil = buat_docx_tugas(
+            str(data_konten.get("judul_dokumen") or judul or "Tugas Kuliah"),
+            str(data_konten.get("isi_lengkap") or ""),
+            str(data_konten.get("nama_file") or f"Tugas_{os.getenv('NPM', 'VClass')}.docx"),
+            sub_bagian=data_konten.get("sub_bagian"),
+        )
+    elif fmt == "xlsx":
+        file_hasil = buat_xlsx_tugas(
+            str(data_konten.get("judul_dokumen") or judul or "Tugas Spreadsheet"),
+            list(data_konten.get("sheets") or []),
+            str(data_konten.get("nama_file") or f"Tugas_{os.getenv('NPM', 'VClass')}.xlsx"),
+        )
+    else:
+        file_hasil = buat_pdf_tugas(
+            str(data_konten.get("judul_dokumen") or judul or "Tugas Kuliah"),
+            str(data_konten.get("isi_lengkap") or ""),
+            str(data_konten.get("nama_file") or f"Tugas_{os.getenv('NPM', 'VClass')}.pdf"),
+        )
+
+    return file_hasil, fmt, data_konten

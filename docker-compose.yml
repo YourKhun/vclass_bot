@@ -1,0 +1,39 @@
+services:
+  vclass-bot:
+    build: .
+    container_name: vclass-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    shm_size: "1gb"
+    volumes:
+      - ./session.json:/app/session.json
+      - ./data:/app/data
+      - ./output:/app/output
+      - ./templates:/app/templates
+    networks:
+      - vclass_net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: vclass-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - vclass-bot
+    networks:
+      - vclass_net
+
+networks:
+  vclass_net:
+    driver: bridge
+
+volumes:
+  caddy_data:
+  caddy_config:
